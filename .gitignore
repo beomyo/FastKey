@@ -1,8 +1,9 @@
 # 构建中间产物
 src/app_res.o
-test/
+src/fastkey.o
 dist/FastKey.ini
 dist/FastKey.ini.tmp
 *.tmp
+*.png
 # 本地说明文件（含凭据，不发布）
 AGENTS.md
