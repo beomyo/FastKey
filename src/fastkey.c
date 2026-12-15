@@ -22,6 +22,8 @@
 #define CFG_NAME     L"FastKey.ini"
 #define WM_TRAY      (WM_APP + 1)
 #define WM_APP_ADD   (WM_APP + 3)
+#define WM_APP_SHOW  (WM_APP + 4)
+#define WM_APP_TRIM  (WM_APP + 5)
 #define HOTID_BASE   1
 #define MAX_ENTRIES  (0x4000 - HOTID_BASE - 1)   /* WM_HOTKEY 的 id 为 16 位，留出余量 */
 
@@ -57,7 +59,18 @@ static HFONT g_font;
 static UINT g_msgTaskbarCreated;
 static int g_dpi = 96;
 static int g_dlgOpen;
+static int g_ui;
+static HMODULE g_hComctl;
 static WCHAR g_iniPath[MAX_PATH];
+
+/* 常驻内存优化：链接器直接导入的 DLL 在进程启动时即全部加载。
+ * comdlg32 / advapi32 / comctl32 仅在打开对话框、首次写自启、显示主界面时才用到，
+ * 改为首次使用时 LoadLibrary，用完 FreeLibrary 卸载。 */
+static void trimWorkingSet(void)
+{
+    SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
+}
+
 
 /* ======================= 最小 CRT ======================= */
 
@@ -611,10 +624,13 @@ static void hkUpdateLabel(HWND dlg, UINT mods, UINT vk)
     SetDlgItemTextW(dlg, EDT_HK, buf);
 }
 
-/* 热键捕获框（只读 EDIT 的子类化过程） */
-static LRESULT CALLBACK hkSubProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR ref)
+/* 热键捕获框（只读 EDIT 的子类化过程；用 SetWindowLongPtr 而非 comctl32 的 SetWindowSubclass，
+ * 避免静态导入 comctl32.dll） */
+static WNDPROC g_hkOldProc;
+static UINT g_hkMods, g_hkVk;
+
+static LRESULT CALLBACK hkSubProc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
-    (void)ref;
     if (m == WM_KEYDOWN || m == WM_SYSKEYDOWN) {
         UINT vk = (UINT)w;
         UINT mods = 0;
@@ -625,15 +641,16 @@ static LRESULT CALLBACK hkSubProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR i
         if (mods == 0 && vk == VK_ESCAPE) { PostMessageW(GetParent(h), WM_COMMAND, IDCANCEL, 0); return 0; }
         if (mods == 0 && vk == VK_RETURN) { PostMessageW(GetParent(h), WM_COMMAND, IDOK, 0); return 0; }
         if (vk == VK_CONTROL || vk == VK_SHIFT || vk == VK_MENU || vk == VK_LWIN || vk == VK_RWIN) return 0; /* 等待主键 */
-        UINT *st = (UINT *)GetWindowLongPtrW(h, GWLP_USERDATA);
-        if (st) { st[0] = mods; st[1] = vk; }
+        g_hkMods = mods; g_hkVk = vk;
         hkUpdateLabel(GetParent(h), mods, vk);
         return 0;
     }
     if (m == WM_SYSCHAR || m == WM_CHAR) return 0;
     if (m == WM_GETDLGCODE) return DLGC_WANTALLKEYS | DLGC_WANTCHARS | DLGC_WANTARROWS;
-    if (m == WM_NCDESTROY) RemoveWindowSubclass(h, hkSubProc, id);
-    return DefSubclassProc(h, m, w, l);
+    if (m == WM_NCDESTROY) {
+        if (g_hkOldProc) { SetWindowLongPtrW(h, GWLP_WNDPROC, (LONG_PTR)g_hkOldProc); g_hkOldProc = NULL; }
+    }
+    return CallWindowProcW(g_hkOldProc, h, m, w, l);
 }
 
 static void editCommit(HWND dlg, EditData *d)
@@ -643,8 +660,7 @@ static void editCommit(HWND dlg, EditData *d)
     d->path = getDlgText(dlg, EDT_PATH);
     d->args = getDlgText(dlg, EDT_ARGS);
     d->dir = getDlgText(dlg, EDT_DIR);
-    UINT *st = (UINT *)GetWindowLongPtrW(GetDlgItem(dlg, EDT_HK), GWLP_USERDATA);
-    if (st) { d->mods = st[0]; d->vk = st[1]; }
+    d->mods = g_hkMods; d->vk = g_hkVk;
 }
 
 static void trimInPlace(WCHAR *s)
@@ -715,7 +731,12 @@ static void editBrowse(HWND dlg)
     ofn.nMaxFile = MAX_PATH * 2;
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY;
     ofn.lpstrTitle = L"选择要启动的程序";
-    if (GetOpenFileNameW(&ofn)) {
+    typedef BOOL (WINAPI *PFN_Open)(LPOPENFILENAMEW);
+    HMODULE m = LoadLibraryW(L"comdlg32.dll");
+    PFN_Open pfn = m ? (PFN_Open)(void *)GetProcAddress(m, "GetOpenFileNameW") : NULL;
+    BOOL picked = pfn ? pfn(&ofn) : FALSE;
+    if (m) FreeLibrary(m);
+    if (picked) {
         SetDlgItemTextW(dlg, EDT_PATH, file);
         WCHAR name[256];
         if (!GetDlgItemTextW(dlg, EDT_NAME, name, 256)) {
@@ -786,8 +807,8 @@ static INT_PTR CALLBACK editDlgProc(HWND dlg, UINT m, WPARAM w, LPARAM l)
         hkUpdateLabel(dlg, d->mods, d->vk);
         {
             HWND hk = GetDlgItem(dlg, EDT_HK);
-            UINT *st = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 2 * sizeof(UINT));
-            if (st) { st[0] = d->mods; st[1] = d->vk; SetWindowLongPtrW(hk, GWLP_USERDATA, (LONG_PTR)st); SetWindowSubclass(hk, hkSubProc, 1, 0); }
+            g_hkMods = d->mods; g_hkVk = d->vk;
+            g_hkOldProc = (WNDPROC)SetWindowLongPtrW(hk, GWLP_WNDPROC, (LONG_PTR)hkSubProc);
         }
         if (d->selfIdx < 0) SetDlgItemTextW(dlg, IDOK, L"添加");
         layoutEditDlg(dlg);
@@ -817,14 +838,9 @@ static INT_PTR CALLBACK editDlgProc(HWND dlg, UINT m, WPARAM w, LPARAM l)
             return (INT_PTR)GetSysColorBrush(COLOR_WINDOW);
         }
         break;
-    case WM_DESTROY: {
-        HWND hk = GetDlgItem(dlg, EDT_HK);
-        if (hk) {
-            UINT *st = (UINT *)GetWindowLongPtrW(hk, GWLP_USERDATA);
-            if (st) { wfree(st); SetWindowLongPtrW(hk, GWLP_USERDATA, 0); }
-        }
+    case WM_DESTROY:
+        g_hkOldProc = NULL;
         break;
-    }
     }
     return FALSE;
 }
@@ -920,6 +936,7 @@ static int runEditDialog(HWND owner, EditData *d)
     INT_PTR r = DialogBoxIndirectParamW(g_inst, tpl, owner, editDlgProc, (LPARAM)d);
     wfree(tpl);
     g_dlgOpen--;
+    trimWorkingSet();
     return r == 1;
 }
 
@@ -1004,8 +1021,34 @@ static void openConfigFile(void)
     ShellExecuteW(NULL, L"open", L"notepad.exe", g_iniPath, NULL, SW_SHOWNORMAL);
 }
 
-static void createMainControls(HWND hwnd)
+static void layoutMain(HWND hwnd);
+
+static void destroyUI(HWND hwnd)
 {
+    if (!g_ui) return;
+    g_ui = 0;
+    HWND ch = GetWindow(hwnd, GW_CHILD);
+    while (ch) { HWND nx = GetWindow(ch, GW_HWNDNEXT); DestroyWindow(ch); ch = nx; }
+    g_list = NULL; g_status = NULL;
+    if (g_font) { DeleteObject(g_font); g_font = NULL; }
+    if (g_hComctl) { FreeLibrary(g_hComctl); g_hComctl = NULL; }
+}
+
+static void ensureUI(HWND hwnd)
+{
+    if (g_ui) return;
+    g_ui = 1;
+    /* 首次显示时才加载 comctl32 并创建控件；常驻托盘时不占用这部分内存 */
+    g_hComctl = LoadLibraryW(L"comctl32.dll");
+    if (g_hComctl) {
+        typedef BOOL (WINAPI *PFN_ICC)(const INITCOMMONCONTROLSEX *);
+        PFN_ICC pfn = (PFN_ICC)(void *)GetProcAddress(g_hComctl, "InitCommonControlsEx");
+        if (pfn) { INITCOMMONCONTROLSEX icc; icc.dwSize = sizeof(icc); icc.dwICC = ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES; pfn(&icc); }
+    }
+    NONCLIENTMETRICSW ncm;
+    memset(&ncm, 0, sizeof(ncm));
+    ncm.cbSize = sizeof(ncm);
+    if (SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0)) g_font = CreateFontIndirectW(&ncm.lfMessageFont);
     g_list = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
         0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_LIST, g_inst, NULL);
@@ -1040,7 +1083,22 @@ static void createMainControls(HWND hwnd)
     g_status = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE | SS_LEFT,
         0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_STATUS, g_inst, NULL);
     if (g_font) SendMessageW(g_status, WM_SETFONT, (WPARAM)g_font, FALSE);
+    layoutMain(hwnd);
     listRefresh();
+}
+
+static void trimIdle(HWND hwnd)
+{
+    if (IsWindowVisible(hwnd)) return;
+    trimWorkingSet();
+}
+
+static void showMain(HWND hwnd)
+{
+    if (!g_ui) ensureUI(hwnd);
+    listRefresh();
+    ShowWindow(hwnd, SW_SHOW);
+    SetForegroundWindow(hwnd);
 }
 
 static void layoutMain(HWND hwnd)
@@ -1069,14 +1127,8 @@ static void layoutMain(HWND hwnd)
 static LRESULT CALLBACK wndProc(HWND hwnd, UINT m, WPARAM w, LPARAM l)
 {
     switch (m) {
-    case WM_CREATE: {
-        NONCLIENTMETRICSW ncm;
-        memset(&ncm, 0, sizeof(ncm));
-        ncm.cbSize = sizeof(ncm);
-        if (SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0)) g_font = CreateFontIndirectW(&ncm.lfMessageFont);
-        createMainControls(hwnd);
+    case WM_CREATE:
         return 0;
-    }
     case WM_SIZE:
         if (g_list) layoutMain(hwnd);
         return 0;
@@ -1089,6 +1141,7 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT m, WPARAM w, LPARAM l)
     case WM_HOTKEY: {
         if (g_dlgOpen) return 0;
         launchEntry((int)w - HOTID_BASE);
+        PostMessageW(hwnd, WM_APP_TRIM, 0, 0);
         return 0;
     }
     case WM_COMMAND:
@@ -1132,8 +1185,7 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT m, WPARAM w, LPARAM l)
     }
     case WM_TRAY:
         if (l == WM_LBUTTONDBLCLK) {
-            ShowWindow(hwnd, SW_SHOW);
-            SetForegroundWindow(hwnd);
+            showMain(hwnd);
         } else if (l == WM_RBUTTONUP || l == WM_CONTEXTMENU) {
             POINT pt;
             GetCursorPos(&pt);
@@ -1146,13 +1198,15 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT m, WPARAM w, LPARAM l)
             int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, NULL);
             DestroyMenu(menu);
             PostMessageW(hwnd, WM_NULL, 0, 0);
-            if (cmd == 1) { ShowWindow(hwnd, SW_SHOW); SetForegroundWindow(hwnd); }
+            if (cmd == 1) showMain(hwnd);
             else if (cmd == 2) openConfigFile();
             else if (cmd == 3) PostMessageW(hwnd, WM_CLOSE, 0, 0);
         }
         return 0;
     case WM_CLOSE:
         ShowWindow(hwnd, SW_HIDE);   /* 关闭主窗口 = 隐藏到托盘，快捷键继续生效 */
+        destroyUI(hwnd);
+        trimWorkingSet();
         return 0;
     case WM_QUERYENDSESSION:
         return TRUE;
@@ -1163,9 +1217,15 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT m, WPARAM w, LPARAM l)
         unregAll();
         if (g_iniPath[0]) cfgSave();
         trayRemove(hwnd);
-        if (g_font) DeleteObject(g_font);
+        destroyUI(hwnd);
         PostQuitMessage(0);
         return 0;
+    case WM_APP_TRIM:
+        trimIdle(hwnd);
+        return 0;
+    case WM_SHOWWINDOW:
+        if (!w) PostMessageW(hwnd, WM_APP_TRIM, 0, 0);
+        break;
     default:
         if (g_msgTaskbarCreated && m == g_msgTaskbarCreated) { trayAdd(hwnd); return 0; }
     }
@@ -1221,10 +1281,15 @@ static void initIniPath(void)
 
 static void ensureAutoStart(void)
 {
-    HKEY k;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_SET_VALUE, &k) != ERROR_SUCCESS) return;
+    HMODULE m = LoadLibraryW(L"advapi32.dll");
+    if (!m) return;
+    typedef LONG (WINAPI *PFN_GetVal)(HKEY, LPCWSTR, LPCWSTR, DWORD, LPDWORD, PVOID, LPDWORD);
+    typedef LONG (WINAPI *PFN_SetVal)(HKEY, LPCWSTR, LPCWSTR, DWORD, const void *, DWORD);
+    PFN_GetVal pGet = (PFN_GetVal)(void *)GetProcAddress(m, "RegGetValueW");
+    PFN_SetVal pSet = (PFN_SetVal)(void *)GetProcAddress(m, "RegSetKeyValueW");
+    const WCHAR *run = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
     DWORD sz = 0;
-    if (RegQueryValueExW(k, APP_NAME, NULL, NULL, NULL, &sz) != ERROR_SUCCESS) {
+    if (pGet && pSet && pGet(HKEY_CURRENT_USER, run, APP_NAME, 0x00000002 /* RRF_RT_REG_SZ */, NULL, NULL, &sz) != ERROR_SUCCESS) {
         WCHAR exe[MAX_PATH], val[MAX_PATH + 4];
         DWORD n = GetModuleFileNameW(NULL, exe, MAX_PATH);
         if (n > 0 && n < MAX_PATH) {
@@ -1232,10 +1297,10 @@ static void ensureAutoStart(void)
             *v++ = '"';
             memcpy(v, exe, n * sizeof(WCHAR)); v += n;
             *v++ = '"'; *v = 0;
-            RegSetValueExW(k, APP_NAME, 0, REG_SZ, (const BYTE *)val, (DWORD)((wlen(val) + 1) * sizeof(WCHAR)));
+            pSet(HKEY_CURRENT_USER, run, APP_NAME, 1 /* REG_SZ */, val, (DWORD)((wlen(val) + 1) * sizeof(WCHAR)));
         }
     }
-    RegCloseKey(k);
+    FreeLibrary(m);
 }
 
 void WINAPI wWinMainCRTStartup(void)
@@ -1271,20 +1336,16 @@ void WINAPI wWinMainCRTStartup(void)
     {
         HANDLE mutex = CreateMutexW(NULL, TRUE, L"Local\\FastKey_SingleInstance");
         if (mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
-            if (g_argAdd) {
-                HWND old = FindWindowW(L"FastKeyMainWnd", NULL);
-                if (old) PostMessageW(old, WM_APP_ADD, 0, 0);
+            HWND old = FindWindowW(L"FastKeyMainWnd", NULL);
+            if (old) {
+                PostMessageW(old, WM_APP_SHOW, 0, 0);
+                if (g_argAdd) PostMessageW(old, WM_APP_ADD, 0, 0);
             }
             ExitProcess(0);
         }
     }
 
     cfgLoad();
-
-    INITCOMMONCONTROLSEX icc;
-    icc.dwSize = sizeof(icc);
-    icc.dwICC = ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES;
-    InitCommonControlsEx(&icc);
 
     WNDCLASSEXW wc;
     memset(&wc, 0, sizeof(wc));
@@ -1308,13 +1369,21 @@ void WINAPI wWinMainCRTStartup(void)
     regAll();
     trayAdd(g_hwnd);
     ensureAutoStart();
-    ShowWindow(g_hwnd, SW_SHOWNORMAL);
-    UpdateWindow(g_hwnd);
+    /* 已配置过则静默驻留托盘，不创建任何界面控件（内存最低）；
+     * 首次运行或 /add 时显示主界面方便配置。双击 exe 也会唤出已运行实例。 */
+    if (g_cfg.count > 0 && !g_argAdd) {
+        ShowWindow(g_hwnd, SW_HIDE);
+    } else {
+        showMain(g_hwnd);
+        UpdateWindow(g_hwnd);
+    }
+    trimWorkingSet();
     if (g_argAdd) PostMessageW(g_hwnd, WM_APP_ADD, 0, 0);
 
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
         if (msg.message == WM_APP_ADD) { if (!g_dlgOpen) addFlow(g_hwnd); continue; }
+        if (msg.message == WM_APP_SHOW) { showMain(g_hwnd); continue; }
         if (msg.message == WM_HOTKEY || msg.message == WM_TRAY) { DispatchMessageW(&msg); continue; }
         if (!IsDialogMessageW(g_hwnd, &msg)) {
             TranslateMessage(&msg);
