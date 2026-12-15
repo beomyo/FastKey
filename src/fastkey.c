@@ -24,6 +24,7 @@
 #define WM_APP_ADD   (WM_APP + 3)
 #define WM_APP_SHOW  (WM_APP + 4)
 #define WM_APP_TRIM  (WM_APP + 5)
+#define WM_APP_EXIT  (WM_APP + 6)
 #define HOTID_BASE   1
 #define MAX_ENTRIES  (0x4000 - HOTID_BASE - 1)   /* WM_HOTKEY 的 id 为 16 位，留出余量 */
 
@@ -1200,7 +1201,7 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT m, WPARAM w, LPARAM l)
             PostMessageW(hwnd, WM_NULL, 0, 0);
             if (cmd == 1) showMain(hwnd);
             else if (cmd == 2) openConfigFile();
-            else if (cmd == 3) PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            else if (cmd == 3) PostMessageW(hwnd, WM_APP_EXIT, 0, 0);
         }
         return 0;
     case WM_CLOSE:
@@ -1222,6 +1223,9 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT m, WPARAM w, LPARAM l)
         return 0;
     case WM_APP_TRIM:
         trimIdle(hwnd);
+        return 0;
+    case WM_APP_EXIT:
+        DestroyWindow(hwnd);   /* 真正退出（WM_CLOSE 只负责隐藏到托盘） */
         return 0;
     case WM_SHOWWINDOW:
         if (!w) PostMessageW(hwnd, WM_APP_TRIM, 0, 0);
